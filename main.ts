@@ -5,7 +5,7 @@
 // copies dashboard/ and screenshots/ into /output, and writes /output/dossier.json.
 //
 // Local run:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input /Users/Shared/makefun-kits/token-radar-01/token-radar-01-kit/input/snapshot.json
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -86,6 +86,6 @@ writeFileSync(
 );
 
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked (${radar.early_size} early, ${radar.live_size} live benchmarks)\n` +
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked (${radar.counts.early} early, ${radar.counts.parented} parented, ${radar.counts.excluded} excluded, ${radar.counts.live} live)\n` +
     `token radar: wrote board.json, data.js, dashboard (${dashFiles.length} files), screenshots (${shots.length} images), dossier.json -> ${out}\n`,
 );
