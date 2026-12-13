@@ -1,16 +1,18 @@
 // Empirical Token Radar model (Node 22 stdlib only, deterministic).
-// Partitions all 758 snapshot protocols, fits Huber log(mcap)~log(tvl) + L2 logistic peer rate
-// on the sealed snapshot at runtime, runs 5-fold/walk-forward CV & 200x bootstrap intervals,
-// and computes pro-rata Farm Economics + 6 concrete farm steps per ranked protocol.
+// Partitions all 758 protocols, fits Huber log(mcap)~log(tvl) + strictly in-fold standardized
+// 6-feature L2 logistic Peer Odds, runs joint 200x bootstrap, and ranks by Expected Value
+// = max(1, round(value_if_launched_usd * peer_token_rate)).
 
 import {
   evaluatePeerModel,
   evaluateValuationModel,
   predictHuber,
-  predictLogistic,
-  runBootstrap,
+  predictPeerFromModel,
+  runJointBootstrap,
+  signedLog1p,
   type LiveSample,
   type LogisticSummary,
+  type PeerContribs,
   type PeerSample,
   type RegressionSummary,
 } from './stats.ts';
@@ -64,12 +66,16 @@ export interface BoardRow {
   tier: PreTokenTier;
   in_watchlist: boolean;
   age_days: number | null;
-  implied_value_usd: number;
+  value_if_launched_usd: number;
+  launch_low: number;
+  launch_high: number;
+  peer_token_rate: number;
+  peer_contribs: PeerContribs;
+  implied_value_usd: number; // Risk-adjusted Expected Value = round(value_if_launched_usd * peer_token_rate)
   val_low: number;
   val_high: number;
   rank_low: number;
   rank_high: number;
-  peer_token_rate: number;
   economics: FarmEconomics;
   farm_steps: string[];
 }
@@ -86,12 +92,16 @@ export interface RadarRow {
   age_days: number | null;
   tier: PreTokenTier;
   in_watchlist: boolean;
+  value_if_launched_usd: number;
+  launch_low: number;
+  launch_high: number;
+  peer_token_rate: number;
+  peer_contribs: PeerContribs;
   implied_value_usd: number;
   val_low: number;
   val_high: number;
   rank_low: number;
   rank_high: number;
-  peer_token_rate: number;
   economics: FarmEconomics;
 }
 
@@ -157,7 +167,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'empirical-2';
+export const MODEL_VERSION = 'empirical-3';
 
 const DAY_MS = 86_400_000;
 const DERIVED_CATS = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC']);
@@ -192,13 +202,14 @@ function exclusionReason(p: SnapshotProtocol): ExcludedRow['exclusion_reason'] |
   return null;
 }
 
-function peerFeatures(p: SnapshotProtocol, asOf: string): number[] {
+function base5Features(p: SnapshotProtocol, asOf: string): [number, number, number, number, number] {
   const logTvl = Math.log(Math.max(p.tvl_usd, 1));
-  const growth = Math.min(120, Math.max(-60, p.change_7d ?? 0)) / 100;
-  const age = ageDays(asOf, p.listed_at) ?? 365;
-  const logAge = Math.log(Math.max(age, 1));
+  const growth = signedLog1p(Math.min(200, Math.max(-90, p.change_7d ?? 0)));
+  const age = ageDays(asOf, p.listed_at);
+  const ageMissing = age === null ? 1 : 0;
+  const logAge = Math.log((age ?? 365) + 1);
   const logChains = Math.log(Math.max(p.chains.length, 1));
-  return [1, logTvl, growth, logAge, logChains];
+  return [logTvl, growth, logAge, ageMissing, logChains];
 }
 
 function chainOf(p: SnapshotProtocol): string {
@@ -227,16 +238,16 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
-function computeEconomics(p: SnapshotProtocol, age: number | null, impliedUsd: number): FarmEconomics {
+function computeEconomics(p: SnapshotProtocol, age: number | null, expectedUsd: number): FarmEconomics {
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const gas = gasTierFor(chainOf(p));
   const weeks = Math.max(1, Math.ceil(hold / 7));
   const totalGas = round2(gas.setup + weeks * gas.weekly + gas.exit);
-  const activeMinutes = 30 + weeks * 8; // 5m wallet + 15m deploy + 8m/wk cadence + 10m exit
+  const activeMinutes = 30 + weeks * 8;
   const tvl = Math.max(p.tvl_usd, 1);
   const tvlShare = capital / tvl;
-  const exampleAirdrop = round2(tvlShare * impliedUsd * 0.08); // illustrative 8% community allocation
+  const exampleAirdrop = round2(tvlShare * expectedUsd * 0.08);
   const breakevenFdv = Math.round(totalGas / Math.max(tvlShare * 0.08, 1e-12));
   return {
     recommended_capital_usd: capital,
@@ -362,12 +373,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     }
   }
 
-  // Strict 758/758 accounting invariant
   if (rankedCandidates.length + excludedRows.length + liveProtocols.length !== snapshot.protocols.length) {
     throw new SnapshotError('Protocol partition sum mismatch');
   }
 
-  // 1. Empirical Huber log-linear valuation on non-CEX live protocols with mcap_usd > 0 & tvl_usd > 0
   const liveSamples: LiveSample[] = liveProtocols
     .filter((p) => p.category !== 'CEX' && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0)
     .map((p) => ({
@@ -380,51 +389,66 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       growth: Math.min(120, Math.max(-60, p.change_7d ?? 0)),
       logAge: Math.log(Math.max(ageDays(snapshot.as_of, p.listed_at) ?? 365, 1)),
       logChains: Math.log(Math.max(p.chains.length, 1)),
-      listedAtKey: p.listed_at ?? '9999-99-99',
+      listedAtKey: p.listed_at ?? '9999-9-99',
     }));
 
   const regression = evaluateValuationModel(liveSamples);
 
-  // 2. Empirical L2 logistic Peer Token-Rate on non-derivative pool (live non-derived vs pre-token ranked)
   const peerPool: PeerSample[] = [
     ...liveProtocols
       .filter((p) => exclusionReason(p) === null)
       .map((p) => ({
         slug: p.slug,
+        category: p.category,
         isLive: 1,
-        features: peerFeatures(p, snapshot.as_of),
+        base5: base5Features(p, snapshot.as_of),
         listedAtKey: p.listed_at ?? '9999-99-99',
       })),
     ...rankedCandidates.map(({ p }) => ({
       slug: p.slug,
+      category: p.category,
       isLive: 0,
-      features: peerFeatures(p, snapshot.as_of),
+      base5: base5Features(p, snapshot.as_of),
       listedAtKey: p.listed_at ?? '9999-99-99',
     })),
   ];
 
   const peerModel = evaluatePeerModel(peerPool);
 
-  // 3. Deterministic 200x bootstrap intervals
-  const bootstrapMap = runBootstrap(
+  const bootstrapMap = runJointBootstrap(
     liveSamples,
-    rankedCandidates.map(({ p }) => ({ slug: p.slug, logTvl: Math.log(Math.max(p.tvl_usd, 1)) })),
+    peerPool,
+    rankedCandidates.map(({ p }) => ({
+      slug: p.slug,
+      category: p.category,
+      logTvl: Math.log(Math.max(p.tvl_usd, 1)),
+      base5: base5Features(p, snapshot.as_of),
+    })),
     200,
   );
 
-  // 4. Score & rank all 198 pre-token protocols
   const scored = rankedCandidates.map(({ p, tier }) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
-    const implied = Math.max(1, Math.round(predictHuber(regression.fit, Math.log(Math.max(p.tvl_usd, 1)))));
-    const peerRate = round4(predictLogistic(peerModel.weights, peerFeatures(p, snapshot.as_of)));
+    const valIfLaunched = Math.max(1, Math.round(predictHuber(regression.fit, Math.log(Math.max(p.tvl_usd, 1)))));
+    const b5 = base5Features(p, snapshot.as_of);
+    const { prob, contribs } = predictPeerFromModel(
+      b5,
+      p.category,
+      peerModel.weights,
+      peerModel.means,
+      peerModel.stds,
+      peerModel.catLogOdds,
+    );
+    const peerRate = round4(prob);
+    const expectedVal = Math.max(1, Math.round(valIfLaunched * prob));
     const ci = bootstrapMap.get(p.slug)!;
-    const econ = computeEconomics(p, age, implied);
-    return { p, tier, age, implied, peerRate, ci, econ };
+    const econ = computeEconomics(p, age, expectedVal);
+    return { p, tier, age, valIfLaunched, peerRate, contribs, expectedVal, ci, econ };
   });
 
   scored.sort(
     (a, b) =>
-      b.implied - a.implied ||
+      b.expectedVal - a.expectedVal ||
       b.p.tvl_usd - a.p.tvl_usd ||
       (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0),
   );
@@ -445,12 +469,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     tier: s.tier,
     in_watchlist: s.tier === 'watchlist',
     age_days: s.age,
-    implied_value_usd: s.implied,
+    value_if_launched_usd: s.valIfLaunched,
+    launch_low: s.ci.launchLow,
+    launch_high: s.ci.launchHigh,
+    peer_token_rate: s.peerRate,
+    peer_contribs: s.contribs,
+    implied_value_usd: s.expectedVal,
     val_low: s.ci.valLow,
     val_high: s.ci.valHigh,
     rank_low: s.ci.rankLow,
     rank_high: s.ci.rankHigh,
-    peer_token_rate: s.peerRate,
     economics: s.econ,
     farm_steps: buildFarmSteps(s.p, s.econ),
   }));
@@ -509,12 +537,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       age_days: r.age_days,
       tier: r.tier,
       in_watchlist: r.in_watchlist,
+      value_if_launched_usd: r.value_if_launched_usd,
+      launch_low: r.launch_low,
+      launch_high: r.launch_high,
+      peer_token_rate: r.peer_token_rate,
+      peer_contribs: r.peer_contribs,
       implied_value_usd: r.implied_value_usd,
       val_low: r.val_low,
       val_high: r.val_high,
       rank_low: r.rank_low,
       rank_high: r.rank_high,
-      peer_token_rate: r.peer_token_rate,
       economics: r.economics,
     })),
     excluded: excludedRows,

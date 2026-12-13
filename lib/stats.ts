@@ -1,6 +1,6 @@
 // Empirical statistical modeling for Token Radar (Node 22 stdlib only, 100% deterministic).
-// Provides IRLS Huber regression, 5-fold & walk-forward CV, L2 logistic regression (IRLS),
-// ROC-AUC / Brier / calibration bins, and seeded bootstrap confidence & rank intervals.
+// Provides IRLS Huber regression, 5-fold & walk-forward CV, strictly in-fold standardized
+// 6-feature L2 logistic regression (IRLS), calibration bins, and joint 200x bootstrap.
 
 export interface HuberFit {
   intercept: number;
@@ -37,11 +37,22 @@ export interface CalibrationBin {
   count: number;
 }
 
+export interface PeerContribs {
+  tvl: number;
+  growth: number;
+  age: number;
+  chains: number;
+  category: number;
+}
+
 export interface LogisticSummary {
   poolSize: number;
   liveCount: number;
   preCount: number;
-  weights: number[]; // [intercept, logTvl, growth, logAge, logChains]
+  weights: number[]; // [intercept, z_tvl, z_growth, z_age, z_age_missing, z_chains, z_cat]
+  means: number[];   // 6 feature means
+  stds: number[];    // 6 feature stds
+  catLogOdds: Record<string, number>;
   cvAuc: number;
   cvBrier: number;
   wfAuc: number;
@@ -74,6 +85,10 @@ export function quantile(sorted: number[], q: number): number {
   const hi = Math.ceil(pos);
   if (lo === hi) return sorted[lo]!;
   return sorted[lo]! * (hi - pos) + sorted[hi]! * (pos - lo);
+}
+
+export function signedLog1p(x: number): number {
+  return Math.sign(x) * Math.log1p(Math.abs(x));
 }
 
 /** Fit log(mcap) = a + b * log(tvl) via IRLS Huber loss (delta = 1.345 * MAD). */
@@ -112,33 +127,12 @@ export function fitHuberLogLinear(xs: number[], ys: number[], iters = 25): Huber
 
   const residuals = ys.map((y, i) => y - (a + b * xs[i]!));
   const medRes = median(residuals);
-  // Neutral median residual back-transform minimizes relative error (MedAE) without right-tail outlier inflation.
   const duanFactor = Math.exp(medRes);
   return { intercept: a, slope: b, duanFactor, medianResidual: medRes };
 }
 
 export function predictHuber(fit: HuberFit, logTvl: number): number {
   return Math.max(1, Math.exp(fit.intercept + fit.slope * logTvl) * fit.duanFactor);
-}
-
-/** Fit OLS on arbitrary design matrix X (with intercept in col 0) via normal equations + small ridge. */
-function fitRidgeOls(X: number[][], y: number[], ridge = 1e-4): number[] {
-  const n = X.length;
-  const p = X[0]!.length;
-  const A: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
-  const rhs = new Array<number>(p).fill(0);
-  for (let i = 0; i < n; i++) {
-    const row = X[i]!;
-    const yi = y[i]!;
-    for (let j = 0; j < p; j++) {
-      rhs[j]! += row[j]! * yi;
-      for (let k = 0; k < p; k++) {
-        A[j]![k]! += row[j]! * row[k]!;
-      }
-    }
-  }
-  for (let j = 1; j < p; j++) A[j]![j]! += ridge;
-  return solveLinear(A, rhs);
 }
 
 function solveLinear(A: number[][], b: number[]): number[] {
@@ -163,6 +157,25 @@ function solveLinear(A: number[][], b: number[]): number[] {
   return M.map((r) => r[n]!);
 }
 
+function fitRidgeOls(X: number[][], y: number[], ridge = 1e-4): number[] {
+  const n = X.length;
+  const p = X[0]!.length;
+  const A: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
+  const rhs = new Array<number>(p).fill(0);
+  for (let i = 0; i < n; i++) {
+    const row = X[i]!;
+    const yi = y[i]!;
+    for (let j = 0; j < p; j++) {
+      rhs[j]! += row[j]! * yi;
+      for (let k = 0; k < p; k++) {
+        A[j]![k]! += row[j]! * row[k]!;
+      }
+    }
+  }
+  for (let j = 1; j < p; j++) A[j]![j]! += ridge;
+  return solveLinear(A, rhs);
+}
+
 export interface LiveSample {
   slug: string;
   category: string | null;
@@ -182,7 +195,6 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
   const ys = samples.map((s) => s.logMcap);
   const fullFit = fitHuberLogLinear(xs, ys);
 
-  // 5-fold deterministic CV (sorted by slug so fold assignment is invariant)
   const ordered = [...samples].sort((a, b) => (a.slug < b.slug ? -1 : 1));
   const baseErrs: number[] = [];
   const cvErrs: number[] = [];
@@ -199,7 +211,6 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
     }
   }
 
-  // Walk-forward validation ordered by listedAtKey (oldest 65% train -> newest 35% test)
   const wfSorted = [...samples].sort((a, b) => (a.listedAtKey < b.listedAtKey ? -1 : a.listedAtKey > b.listedAtKey ? 1 : a.slug < b.slug ? -1 : 1));
   const split = Math.floor(n * 0.65);
   const wfTrain = wfSorted.slice(0, split);
@@ -215,7 +226,6 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
   const wfMedAe = median(wfErrs);
   const medAeImprovementPct = ((baselineMedAe - cvMedAe) / baselineMedAe) * 100;
 
-  // Test candidate covariates individually against base log(TVL) model via 5-fold CV & walk-forward
   const covDefs: { name: string; extract: (s: LiveSample, catMap?: Map<string, number>) => number }[] = [
     { name: 'change_7d', extract: (s) => s.growth / 100 },
     { name: 'log(age_days)', extract: (s) => s.logAge },
@@ -252,7 +262,6 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
       }
     }
 
-    // Walk-forward check for covariate
     const wfCatMap = new Map<string, number>();
     if (cov.name === 'shrunk_category_residual') {
       const grouped = new Map<string, number[]>();
@@ -284,8 +293,8 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
       cvMedAeDelta: Math.round(cvDelta * 1e4) / 1e4,
       wfMedAeDelta: Math.round(wfDelta * 1e4) / 1e4,
       reason: kept
-        ? 'Improves both 5-fold CV and walk-forward MedAE'
-        : `Dropped: degrades/fails held-out MedAE (CV ${cvDelta >= 0 ? '+' : ''}${(cvDelta * 100).toFixed(2)}%, WF ${wfDelta >= 0 ? '+' : ''}${(wfDelta * 100).toFixed(2)}%)`,
+        ? 'Improves both 5-fold CV and walk-forward Log MedAE'
+        : `Dropped: fails >0.005 Log MedAE gain (CV ${cvDelta >= 0 ? '+' : ''}${cvDelta.toFixed(3)}, WF ${wfDelta >= 0 ? '+' : ''}${wfDelta.toFixed(3)})`,
     };
   });
 
@@ -305,8 +314,9 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
 
 export interface PeerSample {
   slug: string;
+  category: string | null;
   isLive: number; // 1 = live, 0 = pre-token
-  features: number[]; // [1, logTvl, growth, logAge, logChains]
+  base5: [number, number, number, number, number]; // [log(tvl), signedLog1p(change_7d), log(age+1), age_missing, log(chains)]
   listedAtKey: string;
 }
 
@@ -316,10 +326,64 @@ function sigmoid(z: number): number {
   return 1 / (1 + Math.exp(-z));
 }
 
-export function fitLogisticIrlS(X: number[][], y: number[], l2 = 2.0, iters = 20): number[] {
+/** Fit shrunk category log-odds strictly on a training slice (zero fold leakage). */
+export function fitCategoryLogOdds(train: PeerSample[], smoothing = 8): Record<string, number> {
+  const total = train.length;
+  const totalPos = train.reduce((a, s) => a + s.isLive, 0);
+  const prior = Math.min(0.99, Math.max(0.01, totalPos / Math.max(1, total)));
+  const priorLogit = Math.log(prior / (1 - prior));
+
+  const counts = new Map<string, { n: number; pos: number }>();
+  for (const s of train) {
+    const k = s.category ?? 'Uncategorized';
+    const cur = counts.get(k) ?? { n: 0, pos: 0 };
+    cur.n++;
+    cur.pos += s.isLive;
+    counts.set(k, cur);
+  }
+  const out: Record<string, number> = {};
+  for (const [k, v] of counts) {
+    const p = (v.pos + smoothing * prior) / (v.n + smoothing);
+    out[k] = Math.log(p / (1 - p)) - priorLogit;
+  }
+  return out;
+}
+
+function raw6Features(s: PeerSample, catOdds: Record<string, number>): number[] {
+  const catVal = catOdds[s.category ?? 'Uncategorized'] ?? 0;
+  return [s.base5[0], s.base5[1], s.base5[2], s.base5[3], s.base5[4], catVal];
+}
+
+function fitScaler(rows: number[][]): { means: number[]; stds: number[] } {
+  const n = rows.length;
+  const d = rows[0]!.length;
+  const means = new Array<number>(d).fill(0);
+  const stds = new Array<number>(d).fill(1);
+  for (const r of rows) {
+    for (let j = 0; j < d; j++) means[j]! += r[j]!;
+  }
+  for (let j = 0; j < d; j++) means[j]! /= Math.max(1, n);
+  const vars = new Array<number>(d).fill(0);
+  for (const r of rows) {
+    for (let j = 0; j < d; j++) {
+      const diff = r[j]! - means[j]!;
+      vars[j]! += diff * diff;
+    }
+  }
+  for (let j = 0; j < d; j++) {
+    stds[j] = Math.max(1e-6, Math.sqrt(vars[j]! / Math.max(1, n)));
+  }
+  return { means, stds };
+}
+
+function applyScaler(raw: number[], means: number[], stds: number[]): number[] {
+  return [1, ...raw.map((v, j) => (v - means[j]!) / stds[j]!)];
+}
+
+export function fitLogisticIrlS(X: number[][], y: number[], l2 = 4.0, iters = 16): number[] {
   const n = X.length;
   const p = X[0]!.length;
-  let w = new Array<number>(p).fill(0);
+  const w = new Array<number>(p).fill(0);
 
   for (let iter = 0; iter < iters; iter++) {
     const g = new Array<number>(p).fill(0);
@@ -348,10 +412,27 @@ export function fitLogisticIrlS(X: number[][], y: number[], l2 = 2.0, iters = 20
   return w;
 }
 
-export function predictLogistic(w: number[], features: number[]): number {
-  let z = 0;
-  for (let j = 0; j < w.length; j++) z += w[j]! * features[j]!;
-  return sigmoid(z);
+export function predictPeerFromModel(
+  base5: [number, number, number, number, number],
+  category: string | null,
+  weights: number[],
+  means: number[],
+  stds: number[],
+  catLogOdds: Record<string, number>,
+): { prob: number; contribs: PeerContribs } {
+  const catVal = catLogOdds[category ?? 'Uncategorized'] ?? 0;
+  const raw = [base5[0], base5[1], base5[2], base5[3], base5[4], catVal];
+  const z = applyScaler(raw, means, stds);
+  let logit = weights[0]!;
+  for (let j = 1; j < z.length; j++) logit += weights[j]! * z[j]!;
+  const contribs: PeerContribs = {
+    tvl: Math.round(weights[1]! * z[1]! * 1e4) / 1e4,
+    growth: Math.round(weights[2]! * z[2]! * 1e4) / 1e4,
+    age: Math.round((weights[3]! * z[3]! + weights[4]! * z[4]!) * 1e4) / 1e4,
+    chains: Math.round(weights[5]! * z[5]! * 1e4) / 1e4,
+    category: Math.round(weights[6]! * z[6]! * 1e4) / 1e4,
+  };
+  return { prob: sigmoid(logit), contribs };
 }
 
 export function rocAuc(probs: number[], labels: number[]): number {
@@ -378,6 +459,16 @@ export function brierScore(probs: number[], labels: number[]): number {
   return s / Math.max(1, probs.length);
 }
 
+function fitPeerSlice(train: PeerSample[], l2 = 4.0) {
+  const catOdds = fitCategoryLogOdds(train);
+  const rawTrain = train.map((s) => raw6Features(s, catOdds));
+  const { means, stds } = fitScaler(rawTrain);
+  const X = rawTrain.map((r) => applyScaler(r, means, stds));
+  const y = train.map((s) => s.isLive);
+  const weights = fitLogisticIrlS(X, y, l2);
+  return { weights, means, stds, catOdds };
+}
+
 export function evaluatePeerModel(pool: PeerSample[]): LogisticSummary {
   const ordered = [...pool].sort((a, b) => (a.slug < b.slug ? -1 : 1));
   const cvProbs: number[] = [];
@@ -386,9 +477,10 @@ export function evaluatePeerModel(pool: PeerSample[]): LogisticSummary {
   for (let fold = 0; fold < 5; fold++) {
     const tr = ordered.filter((_, i) => i % 5 !== fold);
     const te = ordered.filter((_, i) => i % 5 === fold);
-    const w = fitLogisticIrlS(tr.map((s) => s.features), tr.map((s) => s.isLive));
+    const slice = fitPeerSlice(tr, 4.0);
     for (const t of te) {
-      cvProbs.push(predictLogistic(w, t.features));
+      const { prob } = predictPeerFromModel(t.base5, t.category, slice.weights, slice.means, slice.stds, slice.catOdds);
+      cvProbs.push(prob);
       cvLabels.push(t.isLive);
     }
   }
@@ -397,11 +489,10 @@ export function evaluatePeerModel(pool: PeerSample[]): LogisticSummary {
   const split = Math.floor(wfSorted.length * 0.65);
   const wfTr = wfSorted.slice(0, split);
   const wfTe = wfSorted.slice(split);
-  const wWf = fitLogisticIrlS(wfTr.map((s) => s.features), wfTr.map((s) => s.isLive));
-  const wfProbs = wfTe.map((t) => predictLogistic(wWf, t.features));
+  const wfSlice = fitPeerSlice(wfTr, 4.0);
+  const wfProbs = wfTe.map((t) => predictPeerFromModel(t.base5, t.category, wfSlice.weights, wfSlice.means, wfSlice.stds, wfSlice.catOdds).prob);
   const wfLabels = wfTe.map((t) => t.isLive);
 
-  // 5 equal-count calibration bins from 5-fold CV out-of-fold probabilities
   const indexed = cvProbs.map((p, i) => ({ p, y: cvLabels[i]! })).sort((a, b) => a.p - b.p);
   const bins: CalibrationBin[] = [];
   const binCount = 5;
@@ -419,14 +510,19 @@ export function evaluatePeerModel(pool: PeerSample[]): LogisticSummary {
     });
   }
 
-  const fullW = fitLogisticIrlS(ordered.map((s) => s.features), ordered.map((s) => s.isLive));
+  const full = fitPeerSlice(ordered, 4.0);
   const liveCount = pool.filter((s) => s.isLive === 1).length;
+  const roundedCat: Record<string, number> = {};
+  for (const [k, v] of Object.entries(full.catOdds)) roundedCat[k] = Math.round(v * 1e6) / 1e6;
 
   return {
     poolSize: pool.length,
     liveCount,
     preCount: pool.length - liveCount,
-    weights: fullW.map((v) => Math.round(v * 1e6) / 1e6),
+    weights: full.weights.map((v) => Math.round(v * 1e6) / 1e6),
+    means: full.means.map((v) => Math.round(v * 1e6) / 1e6),
+    stds: full.stds.map((v) => Math.round(v * 1e6) / 1e6),
+    catLogOdds: roundedCat,
     cvAuc: Math.round(rocAuc(cvProbs, cvLabels) * 1e4) / 1e4,
     cvBrier: Math.round(brierScore(cvProbs, cvLabels) * 1e4) / 1e4,
     wfAuc: Math.round(rocAuc(wfProbs, wfLabels) * 1e4) / 1e4,
@@ -438,39 +534,63 @@ export function evaluatePeerModel(pool: PeerSample[]): LogisticSummary {
 export interface BootstrapInterval {
   valLow: number;
   valHigh: number;
+  launchLow: number;
+  launchHigh: number;
   rankLow: number;
   rankHigh: number;
 }
 
-/** Deterministic 200-iteration bootstrap on live samples -> 90% value & rank intervals for each ranked protocol. */
-export function runBootstrap(
-  samples: LiveSample[],
-  rankedLogTvls: { slug: string; logTvl: number }[],
+export interface BootstrapTarget {
+  slug: string;
+  category: string | null;
+  logTvl: number;
+  base5: [number, number, number, number, number];
+}
+
+/** Joint 200x bootstrap resampling BOTH 119 live valuation samples & 442 peer pool samples. */
+export function runJointBootstrap(
+  liveSamples: LiveSample[],
+  peerPool: PeerSample[],
+  targets: BootstrapTarget[],
   iterations = 200,
 ): Map<string, BootstrapInterval> {
   const rng = mulberry32(20261114);
-  const n = samples.length;
-  const m = rankedLogTvls.length;
+  const nL = liveSamples.length;
+  const nP = peerPool.length;
+  const m = targets.length;
+
   const valSamples: number[][] = Array.from({ length: m }, () => []);
+  const launchSamples: number[][] = Array.from({ length: m }, () => []);
   const rankSamples: number[][] = Array.from({ length: m }, () => []);
 
   for (let b = 0; b < iterations; b++) {
-    const xs = new Array<number>(n);
-    const ys = new Array<number>(n);
-    for (let i = 0; i < n; i++) {
-      const pick = samples[Math.floor(rng() * n)]!;
+    const xs = new Array<number>(nL);
+    const ys = new Array<number>(nL);
+    for (let i = 0; i < nL; i++) {
+      const pick = liveSamples[Math.floor(rng() * nL)]!;
       xs[i] = pick.logTvl;
       ys[i] = pick.logMcap;
     }
-    const fit = fitHuberLogLinear(xs, ys, 15);
-    const preds = rankedLogTvls.map((r, idx) => ({
-      idx,
-      val: Math.max(1, Math.round(predictHuber(fit, r.logTvl))),
-    }));
-    preds.sort((a, b2) => b2.val - a.val || a.idx - b2.idx);
+    const fit = fitHuberLogLinear(xs, ys, 14);
+
+    const pBoot = new Array<PeerSample>(nP);
+    for (let i = 0; i < nP; i++) {
+      pBoot[i] = peerPool[Math.floor(rng() * nP)]!;
+    }
+    const pSlice = fitPeerSlice(pBoot, 4.0);
+
+    const preds = targets.map((t, idx) => {
+      const launched = Math.max(1, Math.round(predictHuber(fit, t.logTvl)));
+      const { prob } = predictPeerFromModel(t.base5, t.category, pSlice.weights, pSlice.means, pSlice.stds, pSlice.catOdds);
+      const expected = Math.max(1, Math.round(launched * prob));
+      return { idx, launched, expected };
+    });
+
+    preds.sort((a, b2) => b2.expected - a.expected || a.idx - b2.idx);
     for (let rnk = 0; rnk < m; rnk++) {
       const item = preds[rnk]!;
-      valSamples[item.idx]!.push(item.val);
+      valSamples[item.idx]!.push(item.expected);
+      launchSamples[item.idx]!.push(item.launched);
       rankSamples[item.idx]!.push(rnk + 1);
     }
   }
@@ -478,10 +598,13 @@ export function runBootstrap(
   const out = new Map<string, BootstrapInterval>();
   for (let i = 0; i < m; i++) {
     const vs = valSamples[i]!.sort((a, b) => a - b);
+    const ls = launchSamples[i]!.sort((a, b) => a - b);
     const rs = rankSamples[i]!.sort((a, b) => a - b);
-    out.set(rankedLogTvls[i]!.slug, {
+    out.set(targets[i]!.slug, {
       valLow: Math.max(1, Math.round(quantile(vs, 0.05))),
       valHigh: Math.max(1, Math.round(quantile(vs, 0.95))),
+      launchLow: Math.max(1, Math.round(quantile(ls, 0.05))),
+      launchHigh: Math.max(1, Math.round(quantile(ls, 0.95))),
       rankLow: Math.max(1, Math.round(quantile(rs, 0.05))),
       rankHigh: Math.min(m, Math.round(quantile(rs, 0.95))),
     });
