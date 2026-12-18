@@ -31,9 +31,24 @@ MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 Outputs written to `out/`:
 - `board.json` — 198 ranked pre-token protocols with Expected Value, bootstrap CIs, economics, and 6 concrete `farm_steps`.
 - `data.js` — Offline dataset (`window.RADAR`) with all 758 reconciled protocols, CV ablation metrics, and calibration bins.
-- `dashboard/` — Offline-only interactive UI (`index.html`, `app.css`, `app.js`, `< 46 KB` total, zero external URLs).
+- `dashboard/` — Offline-only interactive UI (`index.html`, `app.css`, `app.js`, `48,127` bytes / `< 49 KB` total, zero external URLs, well within the 64 KiB dossier text cap).
 - `screenshots/` — Three `1440x900` views (`1-board.png`, `2-detail.png`, `3-filtered.png`).
 - `dossier.json` — Canonical dossier generated via `vendor/makefun-board.ts`.
+
+## Testing
+
+Zero external test dependencies; run the built-in Node 22 test suite and syntax checks directly:
+
+```bash
+npm test
+npm run check
+```
+
+Or invoke directly without npm:
+
+```bash
+node --test test/*.test.ts
+```
 
 ## License
 

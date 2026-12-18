@@ -1,0 +1,10 @@
+{
+  "name": "token-radar-01",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "check": "node --check dashboard/app.js && node -e \"await import('./lib/model.ts'); await import('./lib/stats.ts'); await import('./vendor/makefun-board.ts');\""
+  }
+}

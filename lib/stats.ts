@@ -26,6 +26,9 @@ export interface RegressionSummary {
   cvMedAe: number;
   wfMae: number;
   wfMedAe: number;
+  // Walk-Forward 同测试切片的 0.25x TVL 基线误差，便于与 wfMae/wfMedAe 同口径对照
+  wfBaselineMae: number;
+  wfBaselineMedAe: number;
   medAeImprovementPct: number;
   covariates: CovariateCheck[];
 }
@@ -217,13 +220,17 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
   const wfTest = wfSorted.slice(split);
   const wfFit = fitHuberLogLinear(wfTrain.map((s) => s.logTvl), wfTrain.map((s) => s.logMcap));
   const wfErrs = wfTest.map((t) => Math.abs(Math.log(predictHuber(wfFit, t.logTvl)) - t.logMcap));
+  // 计算同一 Walk-Forward 测试集上的 0.25x TVL 基线误差，避免拿末尾 35% 切片直接对比全量基线
+  const wfBaseErrs = wfTest.map((t) => Math.abs(Math.log(0.25 * t.tvl) - t.logMcap));
 
   const cvMae = cvErrs.reduce((a, b) => a + b, 0) / cvErrs.length;
   const cvMedAe = median(cvErrs);
   const baselineMae = baseErrs.reduce((a, b) => a + b, 0) / baseErrs.length;
   const baselineMedAe = median(baseErrs);
-  const wfMae = wfErrs.reduce((a, b) => a + b, 0) / wfErrs.length;
+  const wfMae = wfErrs.length > 0 ? wfErrs.reduce((a, b) => a + b, 0) / wfErrs.length : 0;
   const wfMedAe = median(wfErrs);
+  const wfBaselineMae = wfBaseErrs.length > 0 ? wfBaseErrs.reduce((a, b) => a + b, 0) / wfBaseErrs.length : 0;
+  const wfBaselineMedAe = median(wfBaseErrs);
   const medAeImprovementPct = ((baselineMedAe - cvMedAe) / baselineMedAe) * 100;
 
   const covDefs: { name: string; extract: (s: LiveSample, catMap?: Map<string, number>) => number }[] = [
@@ -307,6 +314,8 @@ export function evaluateValuationModel(samples: LiveSample[]): RegressionSummary
     cvMedAe,
     wfMae,
     wfMedAe,
+    wfBaselineMae,
+    wfBaselineMedAe,
     medAeImprovementPct,
     covariates,
   };
