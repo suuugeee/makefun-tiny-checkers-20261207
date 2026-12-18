@@ -170,6 +170,8 @@ export class SnapshotError extends Error {
 export const MODEL_VERSION = 'empirical-3';
 
 const DAY_MS = 86_400_000;
+// 缺失上线日期的协议统一排在 Walk-Forward 时间切片末尾，避免被当成早期样本
+const MISSING_LISTED_AT = '9999-99-99';
 const DERIVED_CATS = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC']);
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const WRAPPED_STAKED = /\b(wrapped|staked|staking)\b/i;
@@ -389,7 +391,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       growth: Math.min(120, Math.max(-60, p.change_7d ?? 0)),
       logAge: Math.log(Math.max(ageDays(snapshot.as_of, p.listed_at) ?? 365, 1)),
       logChains: Math.log(Math.max(p.chains.length, 1)),
-      listedAtKey: p.listed_at ?? '9999-9-99',
+      listedAtKey: p.listed_at || MISSING_LISTED_AT,
     }));
 
   const regression = evaluateValuationModel(liveSamples);
@@ -402,14 +404,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         category: p.category,
         isLive: 1,
         base5: base5Features(p, snapshot.as_of),
-        listedAtKey: p.listed_at ?? '9999-99-99',
+        listedAtKey: p.listed_at || MISSING_LISTED_AT,
       })),
     ...rankedCandidates.map(({ p }) => ({
       slug: p.slug,
       category: p.category,
       isLive: 0,
       base5: base5Features(p, snapshot.as_of),
-      listedAtKey: p.listed_at ?? '9999-99-99',
+      listedAtKey: p.listed_at || MISSING_LISTED_AT,
     })),
   ];
 
